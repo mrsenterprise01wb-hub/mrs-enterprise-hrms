@@ -1,0 +1,44 @@
+{
+  "summary": "Iteration 3 testing — Designation removal / Father's Name field / free-text Department / report-column reorder. Ran the full pytest suite (50 tests): 49 PASS, 1 FAIL. All backend changes verified except employees-excel export which still has OLD column order and 'Designation' column. Frontend fully verified via Playwright: EmployeeForm has no Designation Select, Department is a plain <Input>, emp-father-input is present; Employees list header uses FATHER'S NAME (no DESIGNATION); search filter by father_name AND by department works; Attendance and Payroll pages contain no 'Designation' text; salary-slip preview shows Father's Name (not Designation). New PDF/xlsx column-order tests added using pymupdf + openpyxl. payroll-pdf, employees-pdf, payroll-excel headers verified in correct new order and free of 'Designation'. Salary-slip PDF verified. Also converted TestPayroll.test_cycle_payroll_calculation to be self-contained (was xdist-flaky due to session-scoped fixture per worker).",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "GET /api/reports/employees-excel",
+        "issue": "server.py line 1384 header still has the OLD order and contains 'Designation'. Current header: ['Name','Mobile','Email','Address','Aadhaar','PAN','Bank','Account No','IFSC','UPI','Joining Date','Department','Designation','Salary Type','Daily Wage','Monthly Salary','OT Rate','Emergency Contact','Status']. Expected: ['Name','Code',\"Father's Name\",'Department','Mobile','Email','Address','Aadhaar','PAN','Bank','Account No','IFSC','UPI','Joining Date','Salary Type','Daily Wage','Monthly Salary','OT Rate','Emergency Contact','Status']. Also the data row (line 1390-1399) still writes e.get('designation','') and does NOT write employee_code or father_name. Fix: (1) replace header list on line 1384 with the expected list, (2) update the data-row append (lines 1390-1399) to start with [e.get('name',''), e.get('employee_code',''), e.get('father_name',''), e.get('department',''), e.get('mobile',''), ...] and remove the designation cell. Similar changes were applied correctly in payroll-excel/payroll-pdf/employees-pdf — this endpoint was missed.",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "console 404 (pre-existing)", "issues": ["Failed to load resource: 404 — LOGO_URL is still hardcoded as mrs_logo.jpeg in frontend/src/lib/utils.helpers.js but the uploaded file is mrs_logo.png. Pre-existing from iteration 2, not introduced by iteration 3."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/backend_test.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "HIGH: Fix /api/reports/employees-excel in server.py (line 1384 header + lines 1390-1399 data row) to include 'Code' and \"Father's Name\", reorder to spec, and remove 'Designation'.",
+    "OPTIONAL: Fix pre-existing LOGO_URL hardcoded .jpeg (iteration 2 carry-over)."
+  ],
+  "critical_code_review_comments": [
+    "server.py is now 1426 lines — still needs to be split into routers.",
+    "EmployeeBase model uses extra='ignore', so legacy 'designation' key sent by API clients would be silently dropped. That's intentional per the spec, but any legacy employee documents already in Mongo still have designation stored (harmless, just extra bytes). If cleanup is desired, run a one-time $unset migration.",
+    "Column-order for the 4 report endpoints is duplicated (list literal in each). Consider extracting a single COLUMNS = {...} constant to avoid future drift like the employees-excel miss.",
+    "salary_slip_pdf does not handle the case where the logo file is corrupt (raised OSError, returned 500). Consider wrapping _get_logo_flowable() with a try/except that logs + returns None (see iteration 2 minor note)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/backend_test.py — removed 'designation' from created_employee fixture and TestEmployeeCode; updated TestEmployees.test_update_employee to update father_name (not designation); added new class TestEmployeeSchemaIter3 (2 tests) and TestReportColumnsIter3 (5 tests); replaced corrupt 1x1 PNG bytes in TestSettingsUploads with a valid 10x10 PNG (previous 1x1 PNG was decoded by PIL as broken data stream, causing PDF rendering 500s in TestPdfLayout); made TestPayroll.test_cycle_payroll_calculation self-contained (writes own attendance) to fix xdist worker-isolation flakiness."
+  ],
+  "success_rate": {"backend": "98% (49/50)", "frontend": "100% (all iteration 3 flows verified: EmployeeForm schema, Employees list header + search, Attendance / Payroll sub-labels, SalarySlip preview)"},
+  "test_credentials": "admin@mrsenterprise.com / admin123 (from /app/memory/test_credentials.md)",
+  "seed_data_creation": "Re-uploaded a valid 200x200 navy PNG for logo and 400x100 signature PNG via the API before running tests, because prior iteration left behind a corrupt 1x1 PNG at /app/backend/uploads/logo/mrs_logo.png that broke PDF rendering. Also updated the test payload PNG to a valid 10x10 PNG so future runs don't reintroduce the corruption. Test-created employees are prefixed 'TEST_' and cleaned up in-line; final verify-cleanup ran and removed 'TEST FE Iter3' + 'TEST_ZeroBal_eb14b5'.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Only one open bug: employees-excel column order + missing Code + Father's Name columns (server.py line 1384 + data-row 1390-1399). The other 3 report endpoints (payroll-pdf, employees-pdf, payroll-excel) all pass column-order verification. Frontend is fully compliant. Test file at /app/backend/tests/backend_test.py now has 50 tests; TestReportColumnsIter3 is the class that specifically exercises the new column order. To retest after fix run: `pytest backend/tests/backend_test.py::TestReportColumnsIter3 -n 0 -v`. Note: iteration 2's LOGO_URL/LOGO_PATH .jpeg vs .png bug is still open, unrelated to iteration 3.",
+  "rca of the issue": "employees-excel export code (server.py generate_employees_excel handler around line 1310-1408) was not updated as part of iteration 3, while its 3 siblings (payroll-pdf, employees-pdf, payroll-excel) were. The header list literal on line 1384 and the ws.append(...) data row (lines 1390-1399) still reference the old 19-column layout with 'Designation' in position 13. Reproduction: `curl -H 'Authorization: Bearer <token>' https://mrs-hrms-payroll.preview.emergentagent.com/api/reports/employees-excel -o /tmp/e.xlsx && python -c \"import openpyxl; wb=openpyxl.load_workbook('/tmp/e.xlsx'); ws=wb.active; print([ws.cell(row=6,column=c).value for c in range(1,25)])\"`. Fix: (a) replace line 1384 header list with the 20-column expected list, (b) rewrite the ws.append(...) starting with [name, employee_code, father_name, department, mobile, email, address, aadhaar, pan, bank_name, account_number, ifsc, upi_id, joining_date, salary_type, daily_wage, monthly_salary, overtime_rate, emergency, status] — dropping designation and reordering."
+}

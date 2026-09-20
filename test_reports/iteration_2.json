@@ -1,0 +1,56 @@
+{
+  "summary": "Iteration 2 testing (MVP follow-up). Ran the full 43-test pytest suite: 43/43 PASS including 14 new tests covering employee_code manual field (create + update), settings/signature + settings/logo upload endpoints (success, auth-guard, bad-mimetype rejection), payroll/auto-pay endpoint (clears remaining_balance, skips zero balances, auth-guard), PDF layout smoke via pymupdf (landscape orientation, keyword content, non-empty, 1 image per page), and backup includes signature_url + logo_url. Rendered all three PDFs with pymupdf and confirmed: employees-pdf and payroll-pdf are landscape A4 (842x595), salary-slip is portrait A4 (595x842), and each contains the required keywords ('MRS ENTERPRISE', 'WORKER INFORMATION REPORT'/'PAYROLL REPORT'/'SALARY SLIP', 'Code'/'Employee Code', 'Generated On', 'Sattar Ali', 'Proprietor'). Frontend verified: public HomePublic at / with navy hero + Home/About Us/Services/Contact Us nav + Admin Login button, mobile drawer opens with all links (screenshot confirmed), Admin Login button navigates to /login, admin login redirects to /admin, /admin without auth redirects to /login, sidebar has 7 nav-* entries all pointing to /admin/*, employees list shows 'MRSxxx · Production' prefix, search placeholder is 'Search by code, name, mobile or designation...', employee form has [data-testid=emp-code-input], /admin/payroll has auto-pay-button which opens confirm-auto-pay dialog, /admin/settings has upload-signature-button, upload-logo-button, settings-logo-preview, settings-signature-preview.",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "reports/*-pdf, reports/*-excel",
+        "issue": "LOGO_PATH is hardcoded to 'mrs_logo.jpeg' at module load (server.py line 52). The upload_logo endpoint writes files as 'mrs_logo.<ext>' (png/jpg/webp preserved). If the uploaded logo is anything but .jpeg (e.g. .png as most users will upload), _get_logo_flowable() returns None and payroll_excel/employees_excel skip img insertion => logo is MISSING from all PDF and Excel exports. Confirmed via pymupdf: only 1 image (signature footer) per page, 0 logo. Fix: change _get_logo_flowable and the Excel branches to glob LOGO_DIR for any 'mrs_logo.*' file (same pattern _get_signature_flowable already uses).",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": [
+      {"endpoint": "/api/settings/signature|logo", "issue": "Silently swallows exceptions in reportlab drawImage (canvas.drawImage try/except pass). If a corrupt image is uploaded there is no diagnostic and PDFs will silently render without signature/logo. Add logging."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {
+        "component": "utils.helpers.js / LOGO_URL usage",
+        "issue": "/app/frontend/src/lib/utils.helpers.js exports LOGO_URL = `${REACT_APP_BACKEND_URL}/api/uploads/logo/mrs_logo.jpeg`. The actual uploaded logo is /api/uploads/logo/mrs_logo.png (or .png/.webp/etc per upload). Result: every page that renders this constant image throws a 404 in the browser console and shows a broken/empty white square (visible on Home hero right card, Login page top-left 'MRS HRMS' logo box, and admin sidebar top area). Fix: fetch company settings on app start (or use a hook) and use settings.logo_url (with REACT_APP_BACKEND_URL prefix) instead of a hardcoded filename.",
+        "selector": "img[src*='mrs_logo.jpeg']",
+        "priority": "HIGH"
+      }
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "HomePublic hero (desktop)", "issues": ["Right-side card contains a large empty white square where the hero image/logo was expected — same LOGO_URL 404 bug leaves a broken image."]},
+      {"screen": "Login page", "issues": ["The 'MRS HRMS' logo box on the left shows a blank/broken image — same LOGO_URL 404 bug."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/backend_test.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "HIGH: Fix logo file-extension coupling — replace hardcoded '.jpeg' in server.py LOGO_PATH and frontend utils.helpers.js LOGO_URL with dynamic resolution (backend: glob LOGO_DIR / 'mrs_logo.*'; frontend: use settings.logo_url from GET /api/settings + REACT_APP_BACKEND_URL).",
+    "OPTIONAL: Add server-side logging when reportlab image drawing fails (currently caught silently)."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 1400+ lines; still not split into routers as recommended in iteration 1.",
+    "compute_payroll_for_employee is still called sequentially in /api/payroll, /api/dashboard, /api/payroll/auto-pay for each active employee — consider asyncio.gather for larger workforces.",
+    "Employee model has employee_code:Optional[str]='' — the requirement says the code is REQUIRED. Enforcement is only client-side (frontend toast). If admin uses the API directly they can still create employees without a code. Consider validating server-side (either min_length=1 or a Field validator) to prevent bypass.",
+    "upload_signature/upload_logo delete existing files with a bare `pass` on exception — safe, but if disk is read-only the failure is invisible.",
+    "The Excel branches still write '_______________________' as a placeholder signature line even though the signature image is also inserted — visually redundant.",
+    "Auto-pay uses date.today() for the payment date if today is inside the cycle window; if today is BEFORE cycle start, it uses end date. Fine, but the notes field defaults to 'Auto payment for cycle {label}' overwriting any user-supplied notes only when empty — OK. Consider recording a 'batch_id' on each payment so admins can rollback an auto-pay batch."
+  ],
+  "updated_files": [
+    "/app/backend/tests/backend_test.py (added 14 new tests: TestEmployeeCode, TestSettingsUploads, TestAutoPay, TestPdfLayout, TestBackupSignatureLogo)"
+  ],
+  "success_rate": {"backend": "100% (43/43)", "frontend": "~95% (all iteration 2 UI testids present and wired; only the LOGO_URL 404 mars the visual polish)"},
+  "test_credentials": "admin@mrsenterprise.com / admin123 (from /app/memory/test_credentials.md)",
+  "seed_data_creation": "Tests create employees prefixed with TEST_ and delete them in-line. TestSettingsUploads uploads a tiny 1x1 PNG for signature and logo — after the test suite this replaced the seeded assets, so I re-uploaded a proper 400x100 signature PNG and 200x200 navy logo PNG via API for visual verification. Current signature.png and mrs_logo.png files exist and are served correctly at their respective /api/uploads paths.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Backend suite lives at /app/backend/tests/backend_test.py; run with `pytest backend/tests/backend_test.py -n 0` (pytest.ini forces -n 2 --dist loadscope which is fine for the current class layout). 43 tests currently pass. Auto-pay test scope is limited to a single freshly-created employee via employee_ids=[...] to avoid mutating other test-created employees still in the DB. If retesting the logo fix, the file at /app/backend/uploads/logo/ is currently mrs_logo.png (not .jpeg) so any fix should just work; you can verify visually by (a) checking img on /admin/settings > logo preview renders, (b) generating employees-pdf and confirming pymupdf finds 2 images per page (logo header + signature footer) instead of 1.",
+  "rca of the issue": "LOGO_URL/LOGO_PATH bug — the file-extension is hardcoded as .jpeg in two places: backend server.py line 52 (LOGO_PATH = LOGO_DIR / 'mrs_logo.jpeg') and frontend src/lib/utils.helpers.js line 1. The upload_logo endpoint correctly writes the file with the original extension (e.g. mrs_logo.png) and correctly updates company_settings.logo_url in Mongo. However, both the PDF/Excel generators (_get_logo_flowable, XLImage(str(LOGO_PATH))) and the frontend hardcoded LOGO_URL constant look for the wrong static filename, so any logo upload that isn't a .jpeg leaves the app looking as if no logo was uploaded. Reproduction: (1) POST /api/settings/logo with a PNG file, (2) GET /api/reports/employees-pdf and check with pymupdf: only 1 image per page (signature) instead of 2. Same on the UI. Fix outline: (a) backend — use `next(iter(LOGO_DIR.glob('mrs_logo.*')), None)` inside _get_logo_flowable and the Excel branches; (b) frontend — replace LOGO_URL constant with a hook/context that reads settings.logo_url from /api/settings and prefixes REACT_APP_BACKEND_URL."
+}

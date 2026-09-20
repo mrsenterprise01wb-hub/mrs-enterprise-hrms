@@ -1,0 +1,76 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
+
+:root {
+  --background: 60 43% 98%;
+  --foreground: 0 0% 7%;
+  --card: 0 0% 100%;
+  --card-foreground: 0 0% 7%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 0 0% 7%;
+  --primary: 42 68% 46%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 60 15% 96%;
+  --secondary-foreground: 0 0% 7%;
+  --muted: 60 15% 94%;
+  --muted-foreground: 0 0% 40%;
+  --accent: 42 68% 46%;
+  --accent-foreground: 0 0% 100%;
+  --destructive: 0 84% 60%;
+  --destructive-foreground: 0 0% 100%;
+  --border: 43 20% 89%;
+  --input: 43 20% 89%;
+  --ring: 42 68% 46%;
+  --radius: 0.5rem;
+}
+
+* {
+  border-color: hsl(var(--border));
+}
+
+body {
+  background-color: #FDFDF9;
+  color: #111111;
+  font-family: 'Manrope', system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  margin: 0;
+}
+
+.font-serif {
+  font-family: 'Playfair Display', serif;
+}
+
+.font-sans {
+  font-family: 'Manrope', sans-serif;
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: #FDFDF9; }
+::-webkit-scrollbar-thumb { background: #E5E2DC; border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: #C59B27; }
+
+/* Print styles for salary slip preview */
+@media print {
+  body { background: white; }
+  .no-print { display: none !important; }
+}
+
+.brand-gradient-border {
+  position: relative;
+}
+.brand-gradient-border::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(135deg, #C59B27, transparent 50%, #111111);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+          mask-composite: exclude;
+  pointer-events: none;
+}
