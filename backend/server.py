@@ -257,6 +257,22 @@ async def startup():
     except Exception as e:
         logging.warning(f"Index creation issue: {e}")
 
+    # One-time migration: legacy `fathers_name` -> `father_name` so old VPS data shows up.
+    try:
+        legacy = await db.employees.find({"fathers_name": {"$exists": True}}, {"_id": 0}).to_list(100000)
+        migrated = 0
+        for emp in legacy:
+            fn = (emp.get("fathers_name") or "").strip()
+            update = {"$unset": {"fathers_name": ""}}
+            if fn and not (emp.get("father_name") or "").strip():
+                update["$set"] = {"father_name": fn}
+            await db.employees.update_one({"id": emp["id"]}, update)
+            migrated += 1
+        if migrated:
+            logging.info(f"Migrated legacy fathers_name on {migrated} employees")
+    except Exception as e:
+        logging.warning(f"father_name migration issue: {e}")
+
 @app.on_event("shutdown")
 async def shutdown():
     client.close()
@@ -315,8 +331,7 @@ async def upload_signature(file: UploadFile = File(...), user=Depends(get_curren
         try: p.unlink()
         except Exception: pass
     contents = await file.read()
-    with open(dest, "wb") as f:
-        f.write(contents)
+    Path(dest).write_bytes(contents)
     signature_url = f"/api/uploads/signature/{dest.name}"
     await db.company_settings.update_one({"id": "singleton"}, {"$set": {"signature_url": signature_url}}, upsert=True)
     return {"signature_url": signature_url}
@@ -331,8 +346,7 @@ async def upload_logo(file: UploadFile = File(...), user=Depends(get_current_use
         try: p.unlink()
         except Exception: pass
     contents = await file.read()
-    with open(dest, "wb") as f:
-        f.write(contents)
+    Path(dest).write_bytes(contents)
     logo_url = f"/api/uploads/logo/{dest.name}"
     await db.company_settings.update_one({"id": "singleton"}, {"$set": {"logo_url": logo_url}}, upsert=True)
     return {"logo_url": logo_url}
@@ -386,8 +400,7 @@ async def upload_photo(emp_id: str, file: UploadFile = File(...), user=Depends(g
     filename = f"{emp_id}.{ext}"
     dest = PHOTOS_DIR / filename
     contents = await file.read()
-    with open(dest, "wb") as f:
-        f.write(contents)
+    Path(dest).write_bytes(contents)
     photo_url = f"/api/uploads/photos/{filename}"
     await db.employees.update_one({"id": emp_id}, {"$set": {"photo_url": photo_url}})
     return {"photo_url": photo_url}
@@ -410,8 +423,7 @@ async def upload_document(
     filename = f"{emp_id}_{kind}.{ext}"
     dest = DOCS_DIR / filename
     contents = await file.read()
-    with open(dest, "wb") as f:
-        f.write(contents)
+    Path(dest).write_bytes(contents)
     doc_url = f"/api/uploads/documents/{filename}"
     docs = existing.get("documents") or {}
     docs[kind] = {"url": doc_url, "filename": file.filename, "uploaded_at": datetime.now(timezone.utc).isoformat()}
@@ -1408,6 +1420,332 @@ async def employees_excel(user=Depends(get_current_user)):
         buffer,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": 'attachment; filename="employees.xlsx"'}
+    )
+
+@api_router.get("/reports/attendance-monthly-pdf")
+async def attendance_monthly_pdf(cycle: Optional[str] = None, user=Depends(get_current_user)):
+    """Monthly Attendance Calendar PDF (24-23 cycle). Columns: employee + each day + summary totals."""
+    if cycle:
+        start, end, label = parse_cycle_key(cycle)
+    else:
+        start, end, label = get_cycle_bounds(date.today())
+
+    employees = await db.employees.find({"status": "active"}, {"_id": 0}).sort("created_at", 1).to_list(1000)
+    att_docs = await db.attendance.find(
+        {"date": {"$gte": start.isoformat(), "$lte": end.isoformat()}},
+        {"_id": 0}
+    ).to_list(100000)
+    att_map: dict[tuple[str, str], str] = {}
+    for a in att_docs:
+        att_map[(a["employee_id"], a["date"])] = a.get("status", "")
+
+    company = await _get_company()
+
+    # Build day list
+    days: list[date] = []
+    d = start
+    while d <= end:
+        days.append(d)
+        d = d + timedelta(days=1)
+
+    def short(s: str) -> str:
+        return {"present": "P", "absent": "A", "half_day": "H", "leave": "L",
+                "weekly_off": "WO", "holiday": "HO"}.get(s, "")
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=landscape(A4),
+                            leftMargin=10*mm, rightMargin=10*mm,
+                            topMargin=12*mm, bottomMargin=55*mm)
+    story = []
+    story.append(_build_header(company, "Monthly Attendance Report", label))
+    story.append(Spacer(1, 10))
+
+    # Header row: Employee | d1 d2 ... dn | P | A | H | L | WD
+    hdr_days = [d.strftime("%d") for d in days]
+    header = ["Employee"] + hdr_days + ["P", "A", "H", "L", "WO", "HO", "WD"]
+    data = [header]
+
+    # Totals accumulator
+    grand = {"present": 0, "absent": 0, "half_day": 0, "leave": 0,
+             "weekly_off": 0, "holiday": 0, "wd": 0}
+
+    for emp in employees:
+        row = [emp.get("name", "")]
+        c = {"present": 0, "absent": 0, "half_day": 0, "leave": 0,
+             "weekly_off": 0, "holiday": 0}
+        for dt in days:
+            st = att_map.get((emp["id"], dt.isoformat()), "")
+            row.append(short(st))
+            if st in c:
+                c[st] += 1
+        # Working Days = Present + Half(0.5) — count present as full, half as 0.5
+        wd = c["present"] + 0.5 * c["half_day"]
+        wd_str = str(int(wd)) if wd == int(wd) else f"{wd:.1f}"
+        row += [c["present"], c["absent"], c["half_day"], c["leave"],
+                c["weekly_off"], c["holiday"], wd_str]
+        data.append(row)
+        for k in c:
+            grand[k] += c[k]
+        grand["wd"] += wd
+
+    # TOTAL row
+    wd_t = grand["wd"]
+    wd_t_str = str(int(wd_t)) if wd_t == int(wd_t) else f"{wd_t:.1f}"
+    total_row = ["TOTAL"] + [""] * len(days) + [
+        grand["present"], grand["absent"], grand["half_day"],
+        grand["leave"], grand["weekly_off"], grand["holiday"], wd_t_str
+    ]
+    data.append(total_row)
+
+    # Column widths: fit landscape A4 (~277mm usable)
+    page_usable = landscape(A4)[0] - 20 * mm   # minus margins
+    name_w = 32 * mm
+    summary_w = 9 * mm
+    summary_count = 7
+    day_total_w = page_usable - name_w - summary_count * summary_w
+    day_w = day_total_w / max(len(days), 1)
+    col_widths = [name_w] + [day_w] * len(days) + [summary_w] * summary_count
+
+    tbl = Table(data, repeatRows=1, colWidths=col_widths)
+    style_cmds = [
+        ("BOX", (0, 0), (-1, -1), 0.6, NAVY),
+        ("INNERGRID", (0, 0), (-1, -1), 0.2, colors.HexColor("#D8DBE4")),
+        ("BACKGROUND", (0, 0), (-1, 0), NAVY),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, 0), 7),
+        ("FONTSIZE", (0, 1), (-1, -1), 6.5),
+        ("ALIGN", (1, 0), (-1, -1), "CENTER"),
+        ("ALIGN", (0, 0), (0, -1), "LEFT"),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("LEFTPADDING", (0, 0), (-1, -1), 2),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+        # TOTAL row
+        ("BACKGROUND", (0, -1), (-1, -1), GOLD_LIGHT),
+        ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+        # Summary columns tinted
+        ("BACKGROUND", (-7, 1), (-1, -2), colors.HexColor("#F2F5FA")),
+    ]
+    # Alt row background for day block
+    for i in range(1, len(data) - 1):
+        if i % 2 == 0:
+            style_cmds.append(("BACKGROUND", (0, i), (len(days), i), ROW_ALT))
+    # Color-code status cells
+    color_map = {
+        "P": colors.HexColor("#DCFCE7"),
+        "A": colors.HexColor("#FEE2E2"),
+        "H": colors.HexColor("#FEF3C7"),
+        "L": colors.HexColor("#DBEAFE"),
+        "WO": colors.HexColor("#E2E8F0"),
+        "HO": colors.HexColor("#EDE9FE"),
+    }
+    for row_idx in range(1, len(data) - 1):
+        for col_idx in range(1, len(days) + 1):
+            cell_val = data[row_idx][col_idx]
+            if cell_val in color_map:
+                style_cmds.append(("BACKGROUND", (col_idx, row_idx), (col_idx, row_idx), color_map[cell_val]))
+
+    tbl.setStyle(TableStyle(style_cmds))
+    story.append(tbl)
+
+    # Legend
+    story.append(Spacer(1, 8))
+    legend_data = [[
+        "Legend:",
+        "P — Present", "A — Absent", "H — Half Day",
+        "L — Leave", "WO — Weekly Off", "HO — Holiday", "WD — Working Days"
+    ]]
+    legend = Table(legend_data, colWidths=[18 * mm, 28 * mm, 28 * mm, 28 * mm, 28 * mm, 32 * mm, 30 * mm, 36 * mm])
+    legend.setStyle(TableStyle([
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("TEXTCOLOR", (0, 0), (0, 0), NAVY),
+        ("FONTNAME", (0, 0), (0, 0), "Helvetica-Bold"),
+        ("TEXTCOLOR", (1, 0), (-1, -1), SUBTLE),
+        ("ALIGN", (0, 0), (-1, -1), "LEFT"),
+        ("TOPPADDING", (0, 0), (-1, -1), 2),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+    ]))
+    story.append(legend)
+
+    # Prepared By
+    story.append(Spacer(1, 12))
+    prep_style = ParagraphStyle("prep", fontSize=9, textColor=SUBTLE, fontName="Helvetica-Bold")
+    story.append(Paragraph(f"Prepared By: {company.get('name', 'MRS Enterprise')} HRMS", prep_style))
+
+    doc.build(story, onFirstPage=_footer_callback(company), onLaterPages=_footer_callback(company))
+    buffer.seek(0)
+    return StreamingResponse(
+        buffer, media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="attendance_{cycle_key_for(start)}.pdf"'}
+    )
+
+@api_router.get("/reports/attendance-monthly-excel")
+async def attendance_monthly_excel(cycle: Optional[str] = None, user=Depends(get_current_user)):
+    """Monthly Attendance Calendar Excel export (24-23 cycle)."""
+    if cycle:
+        start, end, label = parse_cycle_key(cycle)
+    else:
+        start, end, label = get_cycle_bounds(date.today())
+
+    employees = await db.employees.find({"status": "active"}, {"_id": 0}).sort("created_at", 1).to_list(1000)
+    att_docs = await db.attendance.find(
+        {"date": {"$gte": start.isoformat(), "$lte": end.isoformat()}},
+        {"_id": 0}
+    ).to_list(100000)
+    att_map: dict[tuple[str, str], str] = {}
+    for a in att_docs:
+        att_map[(a["employee_id"], a["date"])] = a.get("status", "")
+    company = await _get_company()
+
+    days: list[date] = []
+    d = start
+    while d <= end:
+        days.append(d)
+        d = d + timedelta(days=1)
+
+    def short(s: str) -> str:
+        return {"present": "P", "absent": "A", "half_day": "H", "leave": "L",
+                "weekly_off": "WO", "holiday": "HO"}.get(s, "")
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Attendance"
+
+    dark = PatternFill(start_color="0F1D42", end_color="0F1D42", fill_type="solid")
+    gold = PatternFill(start_color="C59B27", end_color="C59B27", fill_type="solid")
+    gold_light = PatternFill(start_color="FBF2D7", end_color="FBF2D7", fill_type="solid")
+    white_bold = Font(color="FFFFFF", bold=True, size=10)
+    bold = Font(bold=True)
+    thin = Border(
+        left=Side(style='thin', color="CCCCCC"), right=Side(style='thin', color="CCCCCC"),
+        top=Side(style='thin', color="CCCCCC"), bottom=Side(style='thin', color="CCCCCC")
+    )
+    status_fills = {
+        "P": PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid"),
+        "A": PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid"),
+        "H": PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid"),
+        "L": PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid"),
+        "WO": PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid"),
+        "HO": PatternFill(start_color="EDE9FE", end_color="EDE9FE", fill_type="solid"),
+    }
+
+    # Logo + company header
+    if _find_logo_path():
+        try:
+            img = XLImage(str(_find_logo_path()))
+            img.width = 64; img.height = 64
+            ws.add_image(img, "A1")
+        except Exception:
+            pass
+    ws["C1"] = company.get("name", "MRS Enterprise")
+    ws["C1"].font = Font(bold=True, size=16, color="0F1D42")
+    ws["C2"] = company.get("address", "")
+    ws["C2"].font = Font(size=10, color="555555")
+    ws["C3"] = "Monthly Attendance Report"
+    ws["C3"].font = Font(bold=True, size=13, color="C59B27")
+    ws["C4"] = f"Period: {label}"
+    ws["C4"].font = Font(bold=True, size=10)
+    ws["C5"] = f"Generated: {datetime.now().strftime('%d %b %Y, %I:%M %p')}"
+    ws["C5"].font = Font(size=9, color="666666")
+
+    ws.append([])
+    ws.append([])
+
+    # Column header row
+    header = ["Employee"] + [d.strftime("%d-%b") for d in days] + [
+        "Present", "Absent", "Half Day", "Leave", "Weekly Off", "Holiday", "Working Days"
+    ]
+    ws.append(header)
+    hdr_row = ws.max_row
+    for col_idx in range(1, len(header) + 1):
+        c = ws.cell(row=hdr_row, column=col_idx)
+        c.fill = dark; c.font = white_bold; c.border = thin
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    grand = {"present": 0, "absent": 0, "half_day": 0, "leave": 0,
+             "weekly_off": 0, "holiday": 0, "wd": 0.0}
+
+    for emp in employees:
+        c_counts = {"present": 0, "absent": 0, "half_day": 0, "leave": 0,
+                    "weekly_off": 0, "holiday": 0}
+        row_vals = [emp.get("name", "")]
+        for dt in days:
+            st = att_map.get((emp["id"], dt.isoformat()), "")
+            row_vals.append(short(st))
+            if st in c_counts:
+                c_counts[st] += 1
+        wd = c_counts["present"] + 0.5 * c_counts["half_day"]
+        row_vals += [
+            c_counts["present"], c_counts["absent"], c_counts["half_day"],
+            c_counts["leave"], c_counts["weekly_off"], c_counts["holiday"], wd
+        ]
+        ws.append(row_vals)
+        r = ws.max_row
+        # Styling
+        for col_idx in range(1, len(row_vals) + 1):
+            cell = ws.cell(row=r, column=col_idx)
+            cell.border = thin
+            if 2 <= col_idx <= len(days) + 1:
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+                val = cell.value
+                if val in status_fills:
+                    cell.fill = status_fills[val]
+                    cell.font = bold
+            elif col_idx > len(days) + 1:
+                cell.alignment = Alignment(horizontal="center")
+                cell.fill = gold_light
+        for k in c_counts:
+            grand[k] += c_counts[k]
+        grand["wd"] += wd
+
+    # TOTAL row
+    ws.append(["TOTAL"] + [""] * len(days) + [
+        grand["present"], grand["absent"], grand["half_day"],
+        grand["leave"], grand["weekly_off"], grand["holiday"], grand["wd"]
+    ])
+    r = ws.max_row
+    for col_idx in range(1, len(header) + 1):
+        c = ws.cell(row=r, column=col_idx)
+        c.fill = gold; c.font = bold; c.border = thin
+        c.alignment = Alignment(horizontal="center")
+
+    # Column widths
+    ws.column_dimensions["A"].width = 24
+    for i in range(2, len(days) + 2):
+        ws.column_dimensions[ws.cell(row=hdr_row, column=i).column_letter].width = 6
+    for i in range(len(days) + 2, len(header) + 1):
+        ws.column_dimensions[ws.cell(row=hdr_row, column=i).column_letter].width = 12
+    ws.row_dimensions[hdr_row].height = 28
+
+    # Legend
+    ws.append([])
+    ws.append(["Legend:", "P — Present", "A — Absent", "H — Half Day",
+               "L — Leave", "WO — Weekly Off", "HO — Holiday", "WD — Working Days"])
+    legend_row = ws.max_row
+    ws.cell(row=legend_row, column=1).font = Font(bold=True, color="0F1D42")
+
+    # Prepared By + Signature
+    ws.append([])
+    ws.append([])
+    ws.append([f"Prepared By: {company.get('name', 'MRS Enterprise')} HRMS"])
+    ws.cell(row=ws.max_row, column=1).font = Font(bold=True, color="0F1D42")
+    ws.append([])
+    ws.append([])
+    ws.append(["", "", "", "", "", "", "_______________________"])
+    ws.append(["", "", "", "", "", "", "Authorized Signature"])
+    ws.cell(row=ws.max_row, column=7).font = Font(bold=True)
+    ws.append(["", "", "", "", "", "", company.get("signatory_name", "Sattar Ali")])
+    ws.append(["", "", "", "", "", "", company.get("signatory_title", "Proprietor")])
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    buffer.seek(0)
+    return StreamingResponse(
+        buffer,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="attendance_{cycle_key_for(start)}.xlsx"'}
     )
 
 # ==============================

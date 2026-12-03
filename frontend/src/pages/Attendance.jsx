@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { api } from "@/lib/api";
+import { api, BACKEND_URL } from "@/lib/api";
 import { todayISO } from "@/lib/utils.helpers";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,7 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "sonner";
-import { Save, ChevronLeft, ChevronRight } from "lucide-react";
+import { Save, ChevronLeft, ChevronRight, FileDown, FileSpreadsheet } from "lucide-react";
 
 const STATUS_OPTIONS = [
   { value: "present", label: "Present", short: "P", color: "bg-green-100 text-green-800 border-green-300" },
@@ -175,6 +175,32 @@ function Monthly() {
   const [q, setQ] = useState("");
   const [empSel, setEmpSel] = useState("all");
   const [att, setAtt] = useState({}); // key `${empId}_${date}` -> record
+  const [downloading, setDownloading] = useState(null); // 'pdf' | 'excel' | null
+
+  const cycleKey = `${cycleStart.getFullYear()}-${String(cycleStart.getMonth() + 1).padStart(2, "0")}`;
+
+  const download = async (kind) => {
+    setDownloading(kind);
+    try {
+      const path = kind === "pdf" ? "attendance-monthly-pdf" : "attendance-monthly-excel";
+      const url = `${BACKEND_URL}/api/reports/${path}?cycle=${cycleKey}`;
+      const token = localStorage.getItem("token");
+      const res = await fetch(url, { credentials: "include", headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      if (!res.ok) throw new Error("Download failed");
+      const blob = await res.blob();
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = kind === "pdf" ? `attendance_${cycleKey}.pdf` : `attendance_${cycleKey}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      toast.success(`Attendance ${kind.toUpperCase()} downloaded`);
+    } catch {
+      toast.error("Download failed");
+    } finally {
+      setDownloading(null);
+    }
+  };
 
   const load = async () => {
     const [empRes, attRes] = await Promise.all([
@@ -228,10 +254,33 @@ function Monthly() {
             <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter names..." className="mt-1" data-testid="monthly-search" />
           </div>
         </div>
-        <div className="flex flex-wrap gap-2 text-xs">
-          {STATUS_OPTIONS.map((o) => (
-            <span key={o.value} className={`px-2 py-1 rounded border ${o.color}`}>{o.short} — {o.label}</span>
-          ))}
+        <div className="flex flex-wrap gap-2 items-center">
+          <div className="flex flex-wrap gap-2 text-xs">
+            {STATUS_OPTIONS.map((o) => (
+              <span key={o.value} className={`px-2 py-1 rounded border ${o.color}`}>{o.short} — {o.label}</span>
+            ))}
+          </div>
+          <div className="flex gap-2 ml-2">
+            <Button
+              onClick={() => download("pdf")}
+              disabled={!!downloading}
+              data-testid="download-monthly-pdf"
+              className="bg-[#0F1D42] hover:bg-[#C59B27] text-white transition-colors"
+              size="sm"
+            >
+              <FileDown className="w-4 h-4 mr-1" /> {downloading === "pdf" ? "Preparing..." : "Download PDF"}
+            </Button>
+            <Button
+              onClick={() => download("excel")}
+              disabled={!!downloading}
+              data-testid="download-monthly-excel"
+              variant="outline"
+              className="border-[#C59B27] text-[#0F1D42] hover:bg-[#FBF2D7]"
+              size="sm"
+            >
+              <FileSpreadsheet className="w-4 h-4 mr-1" /> {downloading === "excel" ? "Preparing..." : "Download Excel"}
+            </Button>
+          </div>
         </div>
       </Card>
 

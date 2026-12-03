@@ -32,6 +32,16 @@ Personal HRMS + Attendance + Payroll for MRS Enterprise (Malda, WB). Public webs
 - Frontend E2E verified: public home responsive + mobile menu, admin login redirect to `/admin`, sidebar `/admin/*` navigation, employee code shown as prefix in list, Auto Pay dialog, Settings uploads.
 - Fixed post-testing: LOGO_PATH extension coupling — backend now globs `mrs_logo.*`, frontend uses `<BrandLogo/>` with settings.logo_url + candidate fallback.
 
+## Fixes & Features (Dec 03, 2026)
+- **Father's Name Save Bug (P0)** — RESOLVED. Legacy employee docs on user's VPS had field `fathers_name`; the current code uses `father_name`, so after editing-save, the reload fetched the (empty) correct field while legacy data lived under the old key.
+  - Added one-time startup migration in `server.py` that copies `fathers_name` → `father_name` and unsets the legacy key for every existing employee doc.
+  - Verified end-to-end: edit → save → full-page reload shows persisted name; Employees list shows column populated.
+- **Monthly Attendance PDF & Excel Download (P1)** — SHIPPED.
+  - New endpoints: `GET /api/reports/attendance-monthly-pdf?cycle=YYYY-MM` + `GET /api/reports/attendance-monthly-excel?cycle=YYYY-MM`.
+  - PDF (landscape A4): MRS logo, company name/address from Settings, "Payroll Period: 24th–23rd", employee × day grid with color-coded P/A/H/L/WO/HO cells, summary columns (Present, Absent, Half, Leave, WO, HO, Working Days), gold TOTAL row, Legend, "Prepared By" line, and the standard canvas-drawn navy/gold footer with signature image + Sattar Ali / Proprietor.
+  - Excel: identical data in openpyxl workbook with navy header row, color-coded status cells, gold TOTAL row, legend, "Prepared By" + signature section.
+  - Frontend: `Download PDF` and `Download Excel` buttons added to Monthly Calendar tab (uses the currently selected 24-23 cycle).
+
 ## Fixes (Feb 26, 2026)
 - **Attendance Date Shift Bug (P0)** — RESOLVED. Verified end-to-end via UI + API:
   - Daily save for 2026-07-26 → Monthly Calendar cell at column "26" shows "P" (no +1 shift).
