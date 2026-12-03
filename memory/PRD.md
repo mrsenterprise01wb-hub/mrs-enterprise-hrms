@@ -32,6 +32,23 @@ Personal HRMS + Attendance + Payroll for MRS Enterprise (Malda, WB). Public webs
 - Frontend E2E verified: public home responsive + mobile menu, admin login redirect to `/admin`, sidebar `/admin/*` navigation, employee code shown as prefix in list, Auto Pay dialog, Settings uploads.
 - Fixed post-testing: LOGO_PATH extension coupling — backend now globs `mrs_logo.*`, frontend uses `<BrandLogo/>` with settings.logo_url + candidate fallback.
 
+## Fixes & Features (Dec 03, 2026 — Batch 2)
+- **Monthly Attendance Labour Count (P0)** — Added a gold "Labour Count" header row above the day numbers in Monthly Calendar UI (tally = Present + Half Day per day). Same row rendered in PDF (gold band) and Excel (gold-filled row).
+- **Daily Attendance Status Colors (P0)** — Each row background now tints by selected status: Present→green, Absent→red, Half Day→yellow, Leave→blue, Weekly Off→slate, Holiday→purple. Live updates on status change.
+- **Hide Inactive Employees (P0)** — Daily, Monthly Calendar, and Transactions Add-form employee dropdown now show only `status == "active"` employees. Monthly PDF/Excel already filters active-only.
+- **Payroll PDF Footer Logo (P0)** — Replaced the navy "MRS" square badge in footer with the actual uploaded logo image (same source as header). Logo size/position professional (16mm square).
+- **Advance & Bonus Monthly Records + PDF/Excel (P1)** — Transactions page redesigned:
+  - Month picker (ChevronLeft/Right + label), filters txs to that calendar month.
+  - "Month Total" KPI shown next to filters.
+  - Per-tab PDF and Excel downloads: `GET /api/reports/transactions-pdf?type=<t>&month=YYYY-MM` + `/transactions-excel`. Both include Employee, Code, Date, Type, Amount, Notes, Total row, company header + navy/gold footer with signature.
+- **Company Settings Redesign (P1)** — Professional 3-section layout with navy/gold section headers (Company Identity, Authorized Signatory, Brand Assets). New fields:
+  - **GST Number (GSTIN)** — separate field, auto-uppercased, max 15 chars; appears in all PDFs/reports header & footer as `GSTIN: <num>  ·  <address>`.
+  - **Complete Company Address** — switched to multi-line textarea.
+  - **Mobile Number**, **Email Address**, **Signatory Name**, **Signatory Designation** — organized into clean 2-column layout.
+  - Sticky "Save Settings" button at bottom.
+- **One-time GST migration** — if `address` contains "GSTIN: <15-char>" embedded, migration extracts it into the new `gst_number` field and cleans the address. Safe idempotent.
+- **No data loss** — All existing employees / attendance / transactions / settings preserved.
+
 ## Fixes & Features (Dec 03, 2026)
 - **Father's Name Save Bug (P0)** — RESOLVED. Legacy employee docs on user's VPS had field `fathers_name`; the current code uses `father_name`, so after editing-save, the reload fetched the (empty) correct field while legacy data lived under the old key.
   - Added one-time startup migration in `server.py` that copies `fathers_name` → `father_name` and unsets the legacy key for every existing employee doc.

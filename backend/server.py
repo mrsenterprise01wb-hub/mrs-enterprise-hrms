@@ -114,6 +114,7 @@ class CompanySettings(BaseModel):
     id: str = Field(default_factory=lambda: "singleton")
     name: str = "MRS Enterprise"
     address: str = "Malda, West Bengal, India"
+    gst_number: str = ""
     phone: str = ""
     email: str = ""
     signatory_name: str = "Sattar Ali"
@@ -272,6 +273,28 @@ async def startup():
             logging.info(f"Migrated legacy fathers_name on {migrated} employees")
     except Exception as e:
         logging.warning(f"father_name migration issue: {e}")
+
+    # One-time migration: if GSTIN is embedded in address, extract into gst_number field.
+    try:
+        cs = await db.company_settings.find_one({"id": "singleton"})
+        if cs:
+            addr = (cs.get("address") or "").strip()
+            gst_existing = (cs.get("gst_number") or "").strip()
+            import re as _re
+            m = _re.search(r"GSTIN\s*[:\-]?\s*([0-9A-Z]{15})", addr, _re.IGNORECASE)
+            updates = {}
+            if m and not gst_existing:
+                updates["gst_number"] = m.group(1).upper()
+            if m:
+                # Clean address: remove "GSTIN: <gst>" and any leading punctuation/spaces/commas
+                cleaned = _re.sub(r"GSTIN\s*[:\-]?\s*[0-9A-Za-z]{15}\s*[,·\-]?\s*", "", addr, flags=_re.IGNORECASE).strip(" ,-·")
+                if cleaned and cleaned != addr:
+                    updates["address"] = cleaned
+            if updates:
+                await db.company_settings.update_one({"id": "singleton"}, {"$set": updates})
+                logging.info(f"Migrated GST from address: {updates}")
+    except Exception as e:
+        logging.warning(f"GST migration issue: {e}")
 
 @app.on_event("shutdown")
 async def shutdown():
@@ -791,15 +814,25 @@ def _draw_footer_canvas(canvas, doc_obj, company: dict):
     canvas.setLineWidth(0.6)
     canvas.line(left, footer_top_y, right, footer_top_y)
 
-    # Left side: MRS badge + company info
-    badge_size = 14 * mm
+    # Left side: Company logo + company info (same logo as header)
+    badge_size = 16 * mm
     badge_x = left
     badge_y = footer_top_y - badge_size - 2 * mm
-    canvas.setFillColor(NAVY)
-    canvas.rect(badge_x, badge_y, badge_size, badge_size, fill=1, stroke=0)
-    canvas.setFillColor(colors.white)
-    canvas.setFont("Helvetica-Bold", 8)
-    canvas.drawCentredString(badge_x + badge_size / 2, badge_y + badge_size / 2 - 2, "MRS")
+    logo_path = _find_logo_path()
+    logo_drawn = False
+    if logo_path:
+        try:
+            canvas.drawImage(str(logo_path), badge_x, badge_y, width=badge_size, height=badge_size,
+                             mask="auto", preserveAspectRatio=True)
+            logo_drawn = True
+        except Exception:
+            logo_drawn = False
+    if not logo_drawn:
+        canvas.setFillColor(NAVY)
+        canvas.rect(badge_x, badge_y, badge_size, badge_size, fill=1, stroke=0)
+        canvas.setFillColor(colors.white)
+        canvas.setFont("Helvetica-Bold", 8)
+        canvas.drawCentredString(badge_x + badge_size / 2, badge_y + badge_size / 2 - 2, "MRS")
 
     text_x = badge_x + badge_size + 4 * mm
     canvas.setFillColor(NAVY)
@@ -807,7 +840,11 @@ def _draw_footer_canvas(canvas, doc_obj, company: dict):
     canvas.drawString(text_x, badge_y + badge_size - 4 * mm, company.get("name", "MRS Enterprise"))
     canvas.setFillColor(SUBTLE)
     canvas.setFont("Helvetica", 9)
-    canvas.drawString(text_x, badge_y + badge_size - 9 * mm, company.get("address", ""))
+    addr_line = company.get("address", "")
+    gst = (company.get("gst_number") or "").strip()
+    if gst:
+        addr_line = f"GSTIN: {gst}  ·  {addr_line}"
+    canvas.drawString(text_x, badge_y + badge_size - 9 * mm, addr_line)
 
     # Right side: Signature image + line + name + title
     sig_w = 55 * mm
@@ -911,9 +948,13 @@ def _build_header(company: dict, title: str, cycle_label: str = ""):
     )
 
     logo = _get_logo_flowable(32)
+    addr_text = company.get("address", "") or ""
+    gst = (company.get("gst_number") or "").strip()
+    if gst:
+        addr_text = f"GSTIN: {gst}  ·  {addr_text}"
     right_cells = [
         [Paragraph(company.get("name", "MRS ENTERPRISE").upper(), company_style)],
-        [Paragraph(company.get("address", ""), addr_style)],
+        [Paragraph(addr_text, addr_style)],
         [Paragraph(title.upper(), title_style)],
     ]
     if cycle_label:
@@ -1439,6 +1480,19 @@ async def attendance_monthly_pdf(cycle: Optional[str] = None, user=Depends(get_c
     for a in att_docs:
         att_map[(a["employee_id"], a["date"])] = a.get("status", "")
 
+    # Count of present-ish employees per day (Present + 0.5 * Half Day, rounded down)
+    active_ids = {e["id"] for e in employees}
+    daily_count: dict[str, int] = {}
+    for a in att_docs:
+        if a.get("employee_id") not in active_ids:
+            continue
+        st = a.get("status")
+        if st == "present":
+            daily_count[a["date"]] = daily_count.get(a["date"], 0) + 1
+        elif st == "half_day":
+            # count half days as 1 present headcount for labor present tally
+            daily_count[a["date"]] = daily_count.get(a["date"], 0) + 1
+
     company = await _get_company()
 
     # Build day list
@@ -1460,10 +1514,13 @@ async def attendance_monthly_pdf(cycle: Optional[str] = None, user=Depends(get_c
     story.append(_build_header(company, "Monthly Attendance Report", label))
     story.append(Spacer(1, 10))
 
-    # Header row: Employee | d1 d2 ... dn | P | A | H | L | WD
+    # Header rows:
+    #   Row 0 (data[0]): "Labour Count" + daily counts + summary titles row header
+    #   Row 1 (data[1]): "Employee" + day numbers + P/A/H/L/WO/HO/WD
+    count_row = ["Labour Count"] + [str(daily_count.get(dt.isoformat(), 0)) for dt in days] + ["", "", "", "", "", "", ""]
     hdr_days = [d.strftime("%d") for d in days]
     header = ["Employee"] + hdr_days + ["P", "A", "H", "L", "WO", "HO", "WD"]
-    data = [header]
+    data = [count_row, header]
 
     # Totals accumulator
     grand = {"present": 0, "absent": 0, "half_day": 0, "leave": 0,
@@ -1506,15 +1563,21 @@ async def attendance_monthly_pdf(cycle: Optional[str] = None, user=Depends(get_c
     day_w = day_total_w / max(len(days), 1)
     col_widths = [name_w] + [day_w] * len(days) + [summary_w] * summary_count
 
-    tbl = Table(data, repeatRows=1, colWidths=col_widths)
+    tbl = Table(data, repeatRows=2, colWidths=col_widths)
     style_cmds = [
         ("BOX", (0, 0), (-1, -1), 0.6, NAVY),
         ("INNERGRID", (0, 0), (-1, -1), 0.2, colors.HexColor("#D8DBE4")),
-        ("BACKGROUND", (0, 0), (-1, 0), NAVY),
+        # Row 0 = Labour Count row (gold band)
+        ("BACKGROUND", (0, 0), (-1, 0), GOLD),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
         ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
         ("FONTSIZE", (0, 0), (-1, 0), 7),
-        ("FONTSIZE", (0, 1), (-1, -1), 6.5),
+        # Row 1 = Column header row (navy)
+        ("BACKGROUND", (0, 1), (-1, 1), NAVY),
+        ("TEXTCOLOR", (0, 1), (-1, 1), colors.white),
+        ("FONTNAME", (0, 1), (-1, 1), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 1), (-1, 1), 7),
+        ("FONTSIZE", (0, 2), (-1, -1), 6.5),
         ("ALIGN", (1, 0), (-1, -1), "CENTER"),
         ("ALIGN", (0, 0), (0, -1), "LEFT"),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
@@ -1525,11 +1588,11 @@ async def attendance_monthly_pdf(cycle: Optional[str] = None, user=Depends(get_c
         # TOTAL row
         ("BACKGROUND", (0, -1), (-1, -1), GOLD_LIGHT),
         ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
-        # Summary columns tinted
-        ("BACKGROUND", (-7, 1), (-1, -2), colors.HexColor("#F2F5FA")),
+        # Summary columns tinted (data rows only)
+        ("BACKGROUND", (-7, 2), (-1, -2), colors.HexColor("#F2F5FA")),
     ]
-    # Alt row background for day block
-    for i in range(1, len(data) - 1):
+    # Alt row background for day block (skip the 2 header rows + TOTAL row)
+    for i in range(2, len(data) - 1):
         if i % 2 == 0:
             style_cmds.append(("BACKGROUND", (0, i), (len(days), i), ROW_ALT))
     # Color-code status cells
@@ -1541,7 +1604,7 @@ async def attendance_monthly_pdf(cycle: Optional[str] = None, user=Depends(get_c
         "WO": colors.HexColor("#E2E8F0"),
         "HO": colors.HexColor("#EDE9FE"),
     }
-    for row_idx in range(1, len(data) - 1):
+    for row_idx in range(2, len(data) - 1):
         for col_idx in range(1, len(days) + 1):
             cell_val = data[row_idx][col_idx]
             if cell_val in color_map:
@@ -1599,6 +1662,15 @@ async def attendance_monthly_excel(cycle: Optional[str] = None, user=Depends(get
         att_map[(a["employee_id"], a["date"])] = a.get("status", "")
     company = await _get_company()
 
+    # Daily head count (Present + Half Day)
+    active_ids = {e["id"] for e in employees}
+    daily_count: dict[str, int] = {}
+    for a in att_docs:
+        if a.get("employee_id") not in active_ids:
+            continue
+        if a.get("status") in ("present", "half_day"):
+            daily_count[a["date"]] = daily_count.get(a["date"], 0) + 1
+
     days: list[date] = []
     d = start
     while d <= end:
@@ -1652,6 +1724,15 @@ async def attendance_monthly_excel(cycle: Optional[str] = None, user=Depends(get
 
     ws.append([])
     ws.append([])
+
+    # Labour Count row (gold band)
+    count_header = ["Labour Count"] + [daily_count.get(d.isoformat(), 0) for d in days] + ["", "", "", "", "", "", ""]
+    ws.append(count_header)
+    count_row_idx = ws.max_row
+    for col_idx in range(1, len(count_header) + 1):
+        c = ws.cell(row=count_row_idx, column=col_idx)
+        c.fill = gold; c.font = white_bold; c.border = thin
+        c.alignment = Alignment(horizontal="center", vertical="center")
 
     # Column header row
     header = ["Employee"] + [d.strftime("%d-%b") for d in days] + [
@@ -1746,6 +1827,220 @@ async def attendance_monthly_excel(cycle: Optional[str] = None, user=Depends(get
         buffer,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="attendance_{cycle_key_for(start)}.xlsx"'}
+    )
+
+@api_router.get("/reports/transactions-pdf")
+async def transactions_pdf(
+    month: Optional[str] = None,  # YYYY-MM, calendar month
+    type: Optional[str] = None,   # advance | bonus | deduction | payment
+    user=Depends(get_current_user),
+):
+    """Monthly transactions report (Advance/Bonus/etc.) by calendar month."""
+    # Resolve month bounds (calendar month)
+    today = date.today()
+    if month:
+        y, m = map(int, month.split("-"))
+    else:
+        y, m = today.year, today.month
+    start = date(y, m, 1)
+    if m == 12:
+        end = date(y + 1, 1, 1) - timedelta(days=1)
+    else:
+        end = date(y, m + 1, 1) - timedelta(days=1)
+    label = start.strftime("%b %Y")
+
+    tx_filter: dict = {"date": {"$gte": start.isoformat(), "$lte": end.isoformat()}}
+    if type:
+        tx_filter["type"] = type
+    txs = await db.transactions.find(tx_filter, {"_id": 0}).sort("date", 1).to_list(100000)
+    employees = await db.employees.find({}, {"_id": 0}).to_list(10000)
+    emp_name = {e["id"]: e.get("name", "") for e in employees}
+    emp_code = {e["id"]: e.get("employee_code", "") for e in employees}
+
+    type_label = {"advance": "Advances", "bonus": "Bonus", "deduction": "Deductions",
+                  "payment": "Payments"}.get(type or "", "Transactions")
+    company = await _get_company()
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=A4,
+                            leftMargin=12*mm, rightMargin=12*mm,
+                            topMargin=12*mm, bottomMargin=55*mm)
+    story = [_build_header(company, f"{type_label} Report", label), Spacer(1, 10)]
+
+    header = ["#", "Employee", "Code", "Date", "Type", "Amount (INR)", "Notes"]
+    data = [header]
+    total = 0.0
+    for i, t in enumerate(txs, start=1):
+        amt = float(t.get("amount") or 0)
+        total += amt
+        data.append([
+            str(i),
+            emp_name.get(t["employee_id"], "—"),
+            emp_code.get(t["employee_id"], "") or "—",
+            t.get("date", ""),
+            (t.get("type") or "").capitalize(),
+            f"Rs. {amt:,.2f}",
+            t.get("notes", "") or "",
+        ])
+    data.append(["", "", "", "", "TOTAL", f"Rs. {total:,.2f}", ""])
+
+    col_widths = [10*mm, 42*mm, 22*mm, 22*mm, 22*mm, 28*mm, 40*mm]
+    tbl = Table(data, repeatRows=1, colWidths=col_widths)
+    style_cmds = [
+        ("BOX", (0, 0), (-1, -1), 0.6, NAVY),
+        ("INNERGRID", (0, 0), (-1, -1), 0.2, colors.HexColor("#D8DBE4")),
+        ("BACKGROUND", (0, 0), (-1, 0), NAVY),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, 0), 9),
+        ("FONTSIZE", (0, 1), (-1, -1), 8.5),
+        ("ALIGN", (5, 0), (5, -1), "RIGHT"),
+        ("ALIGN", (0, 0), (0, -1), "CENTER"),
+        ("ALIGN", (3, 1), (4, -1), "CENTER"),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("BACKGROUND", (0, -1), (-1, -1), GOLD_LIGHT),
+        ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+    ]
+    for i in range(1, len(data) - 1):
+        if i % 2 == 0:
+            style_cmds.append(("BACKGROUND", (0, i), (-1, i), ROW_ALT))
+    tbl.setStyle(TableStyle(style_cmds))
+    story.append(tbl)
+
+    doc.build(story, onFirstPage=_footer_callback(company), onLaterPages=_footer_callback(company))
+    buffer.seek(0)
+    fname = f"{(type or 'transactions')}_{y}-{m:02d}.pdf"
+    return StreamingResponse(buffer, media_type="application/pdf",
+                             headers={"Content-Disposition": f'inline; filename="{fname}"'})
+
+@api_router.get("/reports/transactions-excel")
+async def transactions_excel(
+    month: Optional[str] = None,
+    type: Optional[str] = None,
+    user=Depends(get_current_user),
+):
+    today = date.today()
+    if month:
+        y, m = map(int, month.split("-"))
+    else:
+        y, m = today.year, today.month
+    start = date(y, m, 1)
+    if m == 12:
+        end = date(y + 1, 1, 1) - timedelta(days=1)
+    else:
+        end = date(y, m + 1, 1) - timedelta(days=1)
+    label = start.strftime("%b %Y")
+
+    tx_filter: dict = {"date": {"$gte": start.isoformat(), "$lte": end.isoformat()}}
+    if type:
+        tx_filter["type"] = type
+    txs = await db.transactions.find(tx_filter, {"_id": 0}).sort("date", 1).to_list(100000)
+    employees = await db.employees.find({}, {"_id": 0}).to_list(10000)
+    emp_name = {e["id"]: e.get("name", "") for e in employees}
+    emp_code = {e["id"]: e.get("employee_code", "") for e in employees}
+
+    company = await _get_company()
+    type_label = {"advance": "Advances", "bonus": "Bonus", "deduction": "Deductions",
+                  "payment": "Payments"}.get(type or "", "Transactions")
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = type_label
+
+    dark = PatternFill(start_color="0F1D42", end_color="0F1D42", fill_type="solid")
+    gold = PatternFill(start_color="C59B27", end_color="C59B27", fill_type="solid")
+    white_bold = Font(color="FFFFFF", bold=True, size=10)
+    bold = Font(bold=True)
+    thin = Border(left=Side(style='thin', color="CCCCCC"), right=Side(style='thin', color="CCCCCC"),
+                  top=Side(style='thin', color="CCCCCC"), bottom=Side(style='thin', color="CCCCCC"))
+
+    if _find_logo_path():
+        try:
+            img = XLImage(str(_find_logo_path()))
+            img.width = 60; img.height = 60
+            ws.add_image(img, "A1")
+        except Exception:
+            pass
+
+    ws["C1"] = company.get("name", "MRS Enterprise")
+    ws["C1"].font = Font(bold=True, size=16, color="0F1D42")
+    addr = company.get("address", "")
+    gst = (company.get("gst_number") or "").strip()
+    ws["C2"] = f"GSTIN: {gst}  ·  {addr}" if gst else addr
+    ws["C2"].font = Font(size=10, color="555555")
+    ws["C3"] = f"{type_label} Report"
+    ws["C3"].font = Font(bold=True, size=13, color="C59B27")
+    ws["C4"] = f"Period: {label}"
+    ws["C4"].font = Font(bold=True, size=10)
+    ws["C5"] = f"Generated: {datetime.now().strftime('%d %b %Y, %I:%M %p')}"
+    ws["C5"].font = Font(size=9, color="666666")
+
+    ws.append([])
+    ws.append([])
+
+    header = ["#", "Employee", "Code", "Date", "Type", "Amount (INR)", "Notes"]
+    ws.append(header)
+    hdr_row = ws.max_row
+    for col_idx in range(1, len(header) + 1):
+        c = ws.cell(row=hdr_row, column=col_idx)
+        c.fill = dark; c.font = white_bold; c.border = thin
+        c.alignment = Alignment(horizontal="center", vertical="center")
+
+    total = 0.0
+    for i, t in enumerate(txs, start=1):
+        amt = float(t.get("amount") or 0)
+        total += amt
+        ws.append([
+            i,
+            emp_name.get(t["employee_id"], "—"),
+            emp_code.get(t["employee_id"], "") or "—",
+            t.get("date", ""),
+            (t.get("type") or "").capitalize(),
+            amt,
+            t.get("notes", "") or "",
+        ])
+        r = ws.max_row
+        for col_idx in range(1, len(header) + 1):
+            ws.cell(row=r, column=col_idx).border = thin
+        ws.cell(row=r, column=6).number_format = '#,##0.00'
+
+    # Total row
+    ws.append(["", "", "", "", "TOTAL", total, ""])
+    r = ws.max_row
+    for col_idx in range(1, len(header) + 1):
+        c = ws.cell(row=r, column=col_idx)
+        c.fill = gold; c.font = bold; c.border = thin
+    ws.cell(row=r, column=6).number_format = '#,##0.00'
+
+    ws.column_dimensions["A"].width = 6
+    ws.column_dimensions["B"].width = 24
+    ws.column_dimensions["C"].width = 14
+    ws.column_dimensions["D"].width = 14
+    ws.column_dimensions["E"].width = 12
+    ws.column_dimensions["F"].width = 16
+    ws.column_dimensions["G"].width = 40
+
+    ws.append([])
+    ws.append([f"Prepared By: {company.get('name', 'MRS Enterprise')} HRMS"])
+    ws.cell(row=ws.max_row, column=1).font = Font(bold=True, color="0F1D42")
+    ws.append([])
+    ws.append([])
+    ws.append(["", "", "", "", "_______________________"])
+    ws.append(["", "", "", "", "Authorized Signature"])
+    ws.cell(row=ws.max_row, column=5).font = Font(bold=True)
+    ws.append(["", "", "", "", company.get("signatory_name", "Sattar Ali")])
+    ws.append(["", "", "", "", company.get("signatory_title", "Proprietor")])
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    buffer.seek(0)
+    fname = f"{(type or 'transactions')}_{y}-{m:02d}.xlsx"
+    return StreamingResponse(
+        buffer,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'}
     )
 
 # ==============================

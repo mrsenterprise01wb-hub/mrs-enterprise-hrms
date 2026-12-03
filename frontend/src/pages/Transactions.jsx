@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { api } from "@/lib/api";
+import { useEffect, useMemo, useState } from "react";
+import { api, BACKEND_URL } from "@/lib/api";
 import { formatINR, formatDate, todayISO } from "@/lib/utils.helpers";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -10,7 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
-import { Plus, Trash2, Search } from "lucide-react";
+import { Plus, Trash2, Search, FileDown, FileSpreadsheet, ChevronLeft, ChevronRight } from "lucide-react";
 import { toast } from "sonner";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
@@ -24,22 +24,47 @@ const TYPE_META = {
   payment: { label: "Payment", badge: "bg-blue-100 text-blue-800" },
 };
 
+function currentMonthKey() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+function monthLabel(key) {
+  const [y, m] = key.split("-").map(Number);
+  const d = new Date(y, m - 1, 1);
+  return d.toLocaleString("en-IN", { month: "long", year: "numeric" });
+}
+function shiftMonth(key, delta) {
+  const [y, m] = key.split("-").map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+function monthBounds(key) {
+  const [y, m] = key.split("-").map(Number);
+  const start = `${y}-${String(m).padStart(2, "0")}-01`;
+  const lastDay = new Date(y, m, 0).getDate();
+  const end = `${y}-${String(m).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
+  return { start, end };
+}
+
 export default function Transactions() {
   const [tab, setTab] = useState("advance");
   const [employees, setEmployees] = useState([]);
   const [txs, setTxs] = useState([]);
   const [q, setQ] = useState("");
+  const [month, setMonth] = useState(currentMonthKey());
+  const [downloading, setDownloading] = useState(null);
   const [form, setForm] = useState({ employee_id: "", amount: "", date: todayISO(), notes: "" });
 
   const load = async () => {
+    const { start, end } = monthBounds(month);
     const [empRes, txRes] = await Promise.all([
       api.get("/employees"),
-      api.get(`/transactions?type=${tab}`),
+      api.get(`/transactions?type=${tab}&start=${start}&end=${end}`),
     ]);
     setEmployees(empRes.data);
     setTxs(txRes.data);
   };
-  useEffect(() => { load(); }, [tab]); // eslint-disable-line
+  useEffect(() => { load(); }, [tab, month]); // eslint-disable-line
 
   const submit = async (e) => {
     e.preventDefault();
@@ -65,6 +90,28 @@ export default function Transactions() {
 
   const empName = (id) => employees.find((e) => e.id === id)?.name || "—";
   const filtered = txs.filter((t) => !q || empName(t.employee_id).toLowerCase().includes(q.toLowerCase()));
+  const monthTotal = useMemo(() => filtered.reduce((s, t) => s + Number(t.amount || 0), 0), [filtered]);
+  const activeEmployees = employees.filter((e) => e.status === "active");
+
+  const download = async (kind) => {
+    setDownloading(kind);
+    try {
+      const path = kind === "pdf" ? "transactions-pdf" : "transactions-excel";
+      const url = `${BACKEND_URL}/api/reports/${path}?type=${tab}&month=${month}`;
+      const token = localStorage.getItem("token");
+      const res = await fetch(url, { credentials: "include", headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      if (!res.ok) throw new Error("Download failed");
+      const blob = await res.blob();
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = kind === "pdf" ? `${tab}_${month}.pdf` : `${tab}_${month}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      toast.success(`${TYPE_META[tab].label} ${kind.toUpperCase()} downloaded`);
+    } catch { toast.error("Download failed"); }
+    finally { setDownloading(null); }
+  };
 
   return (
     <div className="space-y-6" data-testid="transactions-page">
@@ -84,6 +131,7 @@ export default function Transactions() {
 
         {["advance", "bonus", "deduction", "payment"].map((t) => (
           <TabsContent key={t} value={t} className="mt-4 space-y-4">
+            {/* Add form */}
             <Card className="border-[#E5E2DC] p-6">
               <h3 className="font-serif text-xl text-slate-900 mb-4">Add {TYPE_META[t].label}</h3>
               <form onSubmit={submit} className="grid grid-cols-1 md:grid-cols-5 gap-3">
@@ -92,7 +140,7 @@ export default function Transactions() {
                   <Select value={form.employee_id} onValueChange={(v) => setForm({ ...form, employee_id: v })}>
                     <SelectTrigger data-testid="tx-employee-select"><SelectValue placeholder="Select" /></SelectTrigger>
                     <SelectContent>
-                      {employees.map((e) => <SelectItem key={e.id} value={e.id}>{e.name}</SelectItem>)}
+                      {activeEmployees.map((e) => <SelectItem key={e.id} value={e.id}>{e.name}</SelectItem>)}
                     </SelectContent>
                   </Select>
                 </div>
@@ -116,13 +164,36 @@ export default function Transactions() {
               </form>
             </Card>
 
-            <Card className="border-[#E5E2DC] p-4">
-              <div className="relative max-w-md">
-                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                <Input placeholder="Filter by employee..." value={q} onChange={(e) => setQ(e.target.value)} className="pl-9" data-testid="tx-search-input" />
+            {/* Month selector + total + download */}
+            <Card className="border-[#E5E2DC] p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-center gap-1">
+                  <Button variant="outline" size="icon" onClick={() => setMonth(shiftMonth(month, -1))} data-testid="tx-month-prev"><ChevronLeft className="w-4 h-4" /></Button>
+                  <div className="px-3 py-2 border border-[#E5E2DC] rounded-md text-sm font-medium bg-white min-w-[160px] text-center" data-testid="tx-month-label">{monthLabel(month)}</div>
+                  <Button variant="outline" size="icon" onClick={() => setMonth(shiftMonth(month, 1))} data-testid="tx-month-next"><ChevronRight className="w-4 h-4" /></Button>
+                </div>
+                <div className="relative max-w-xs">
+                  <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <Input placeholder="Filter by employee..." value={q} onChange={(e) => setQ(e.target.value)} className="pl-9" data-testid="tx-search-input" />
+                </div>
+              </div>
+              <div className="flex items-center gap-4">
+                <div className="text-right">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-500 font-bold">{monthLabel(month)} Total</div>
+                  <div className="font-serif text-xl text-[#0F1D42]" data-testid="tx-month-total">{formatINR(monthTotal)}</div>
+                </div>
+                <div className="flex gap-2">
+                  <Button onClick={() => download("pdf")} disabled={!!downloading} size="sm" className="bg-[#0F1D42] hover:bg-[#C59B27] text-white transition-colors" data-testid="tx-download-pdf">
+                    <FileDown className="w-4 h-4 mr-1" /> {downloading === "pdf" ? "Preparing..." : "PDF"}
+                  </Button>
+                  <Button onClick={() => download("excel")} disabled={!!downloading} size="sm" variant="outline" className="border-[#C59B27] text-[#0F1D42] hover:bg-[#FBF2D7]" data-testid="tx-download-excel">
+                    <FileSpreadsheet className="w-4 h-4 mr-1" /> {downloading === "excel" ? "Preparing..." : "Excel"}
+                  </Button>
+                </div>
               </div>
             </Card>
 
+            {/* Records table */}
             <Card className="border-[#E5E2DC] overflow-hidden">
               <Table>
                 <TableHeader>
@@ -137,7 +208,7 @@ export default function Transactions() {
                 </TableHeader>
                 <TableBody>
                   {filtered.length === 0 ? (
-                    <TableRow><TableCell colSpan={6} className="text-center py-10 text-slate-400">No {TYPE_META[t].label.toLowerCase()} entries yet.</TableCell></TableRow>
+                    <TableRow><TableCell colSpan={6} className="text-center py-10 text-slate-400">No {TYPE_META[t].label.toLowerCase()} entries for {monthLabel(month)}.</TableCell></TableRow>
                   ) : filtered.map((tx) => (
                     <TableRow key={tx.id} className="hover:bg-slate-50" data-testid={`tx-row-${tx.id}`}>
                       <TableCell className="font-medium">{empName(tx.employee_id)}</TableCell>

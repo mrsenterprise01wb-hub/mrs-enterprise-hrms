@@ -133,8 +133,18 @@ function Daily() {
           <TableBody>
             {filtered.length === 0 ? (
               <TableRow><TableCell colSpan={4} className="text-center py-10 text-slate-400">No active employees.</TableCell></TableRow>
-            ) : filtered.map((e) => (
-              <TableRow key={e.id} className="hover:bg-slate-50" data-testid={`att-row-${e.id}`}>
+            ) : filtered.map((e) => {
+              const st = rows[e.id]?.status || "present";
+              const rowBg = {
+                present: "bg-green-50/70 hover:bg-green-100/70",
+                absent: "bg-red-50/70 hover:bg-red-100/70",
+                half_day: "bg-yellow-50/70 hover:bg-yellow-100/70",
+                leave: "bg-blue-50/70 hover:bg-blue-100/70",
+                weekly_off: "bg-slate-100/70 hover:bg-slate-200/70",
+                holiday: "bg-purple-50/70 hover:bg-purple-100/70",
+              }[st] || "hover:bg-slate-50";
+              return (
+              <TableRow key={e.id} className={`transition-colors ${rowBg}`} data-testid={`att-row-${e.id}`}>
                 <TableCell>
                   <div className="font-medium text-slate-900">{e.name}</div>
                   <div className="text-xs text-slate-500">{e.employee_code || ""}{e.department ? ` · ${e.department}` : ""}</div>
@@ -152,7 +162,8 @@ function Daily() {
                   <Input value={rows[e.id]?.remarks || ""} onChange={(ev) => update(e.id, { remarks: ev.target.value })} placeholder="Optional" data-testid={`att-remarks-${e.id}`} />
                 </TableCell>
               </TableRow>
-            ))}
+              );
+            })}
           </TableBody>
         </Table>
       </Card>
@@ -230,6 +241,22 @@ function Monthly() {
 
   const filtered = employees.filter((e) => (empSel === "all" || e.id === empSel) && (!q || e.name.toLowerCase().includes(q.toLowerCase())));
 
+  // Daily labour count = employees marked Present or Half Day on each day (across active employees).
+  const dailyCount = useMemo(() => {
+    const m = {};
+    const activeIds = new Set(employees.map((e) => e.id));
+    for (const d of days) {
+      const key = iso(d);
+      let n = 0;
+      for (const empId of activeIds) {
+        const st = att[`${empId}_${key}`]?.status;
+        if (st === "present" || st === "half_day") n++;
+      }
+      m[key] = n;
+    }
+    return m;
+  }, [att, days, employees]);
+
   return (
     <div className="space-y-4">
       <Card className="border-[#E5E2DC] p-4 flex flex-col md:flex-row md:items-end gap-3 justify-between">
@@ -288,6 +315,14 @@ function Monthly() {
         <div className="min-w-max">
           <table className="text-xs">
             <thead>
+              <tr className="bg-[#FBF2D7]">
+                <th className="sticky left-0 bg-[#FBF2D7] p-2 text-left uppercase tracking-wider text-[10px] font-bold text-[#0F1D42] min-w-[180px] border-b border-r border-[#E5E2DC]">Labour Count</th>
+                {days.map((d) => (
+                  <th key={`cnt-${iso(d)}`} className="p-1 border-b border-[#E5E2DC] text-center min-w-[36px] bg-[#FBF2D7]" data-testid={`labour-count-${iso(d)}`}>
+                    <div className="text-slate-800 font-bold text-[11px]">{dailyCount[iso(d)] || 0}</div>
+                  </th>
+                ))}
+              </tr>
               <tr className="bg-[#FDFDF9]">
                 <th className="sticky left-0 bg-[#FDFDF9] p-2 text-left uppercase tracking-wider text-[10px] font-bold text-slate-500 min-w-[180px] border-b border-r border-[#E5E2DC]">Employee</th>
                 {days.map((d) => (
